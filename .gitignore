@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+
+exports/
+test_output/
+test_output_dedup/
+test_output_fullscrape/
+test_output_multi/
+
+.media-import-cache.json
+.import-progress.json
