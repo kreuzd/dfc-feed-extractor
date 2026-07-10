@@ -112,6 +112,7 @@ Useful options:
 ```bash
 python3 export_dresdner_news.py --limit 10
 python3 export_dresdner_news.py --skip-assets
+python3 export_dresdner_news.py --skip-existing
 python3 export_dresdner_news.py --output-format rest-api
 python3 export_dresdner_news.py --output-format rest-import
 python3 export_dresdner_news.py --output-format wxr
@@ -121,6 +122,11 @@ python3 export_dresdner_news.py --asset-url-mode remote
 python3 export_dresdner_news.py --rss-file archived-feed.xml
 python3 export_dresdner_news.py --rss-file ""
 ```
+
+A live progress bar (via `tqdm`) reports asset downloads while the export runs, showing
+how many assets were newly downloaded versus reused. By default every asset is fetched again
+(rewrite everything); pass `--skip-existing` to reuse assets already present in the output
+`assets/` directory so re-runs only download what is missing.
 
 ## Output targets
 

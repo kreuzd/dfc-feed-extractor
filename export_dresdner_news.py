@@ -23,6 +23,46 @@ from bs4 import XMLParsedAsHTMLWarning
 import warnings
 import xml.etree.ElementTree as ET
 
+try:
+    from tqdm import tqdm as _tqdm
+except ImportError:  # pragma: no cover - tqdm is an optional convenience dependency
+    _tqdm = None
+
+
+class _FallbackBar:
+    """Minimal drop-in used when tqdm is not installed."""
+
+    def __init__(self, iterable=None, **kwargs) -> None:
+        self.iterable = iterable if iterable is not None else []
+
+    def __iter__(self):
+        yield from self.iterable
+
+    def update(self, _n: int = 1) -> None:
+        pass
+
+    def set_postfix(self, **_kwargs) -> None:
+        pass
+
+    def set_description(self, _desc: str) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+    def __enter__(self) -> "_FallbackBar":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        pass
+
+
+def progress_bar(iterable=None, **kwargs):
+    """Return a tqdm progress bar, or a no-op fallback when tqdm is absent."""
+    if _tqdm is not None:
+        return _tqdm(iterable, **kwargs)
+    return _FallbackBar(iterable, **kwargs)
+
 
 BASE_URL = "https://www.dresdner-fecht-club.de/"
 RSS_URL = urljoin(BASE_URL, "rss/blog")
@@ -60,22 +100,55 @@ class PreparedPost:
 
 
 class AssetStore:
-    def __init__(self, output_dir: Path) -> None:
+    def __init__(self, output_dir: Path, skip_existing: bool = False) -> None:
         self.output_dir = output_dir
+        self.skip_existing = skip_existing
         self.url_to_asset: dict[str, AssetRecord] = {}
         self.sha_to_asset: dict[str, AssetRecord] = {}
         self.asset_index = 0
+        self.downloaded = 0
+        self.skipped = 0
+
+    def _register(self, url: str, asset: AssetRecord) -> AssetRecord:
+        self.url_to_asset[url] = asset
+        self.sha_to_asset.setdefault(asset.sha256, asset)
+        return asset
+
+    def _load_existing(self, url: str) -> AssetRecord | None:
+        """Reuse an asset already on disk from a previous run, without re-fetching it."""
+        stem = build_asset_stem(url, self.asset_index)
+        assets_dir = self.output_dir / "assets"
+        matches = sorted(assets_dir.glob(f"{stem}.*"))
+        if not matches:
+            return None
+        target_path = matches[0]
+        content = target_path.read_bytes()
+        return AssetRecord(
+            source_url=url,
+            local_path=target_path.relative_to(self.output_dir).as_posix(),
+            sha256=hashlib.sha256(content).hexdigest(),
+            content_type=mimetypes.guess_type(target_path.name)[0],
+            size=len(content),
+        )
 
     def resolve(self, session: requests.Session, url: str) -> AssetRecord:
         if url in self.url_to_asset:
             return self.url_to_asset[url]
 
         self.asset_index += 1
+
+        if self.skip_existing:
+            existing = self._load_existing(url)
+            if existing is not None:
+                self.skipped += 1
+                return self._register(url, existing)
+
         response = session.get(url, timeout=REQUEST_TIMEOUT)
         response.raise_for_status()
         content = response.content
         content_type = response.headers.get("Content-Type")
         sha256 = hashlib.sha256(content).hexdigest()
+        self.downloaded += 1
 
         if sha256 in self.sha_to_asset:
             asset = self.sha_to_asset[sha256]
@@ -93,9 +166,7 @@ class AssetStore:
             content_type=content_type,
             size=len(content),
         )
-        self.url_to_asset[url] = asset
-        self.sha_to_asset[sha256] = asset
-        return asset
+        return self._register(url, asset)
 
 
 def parse_args() -> argparse.Namespace:
@@ -122,6 +193,12 @@ def parse_args() -> argparse.Namespace:
         "--skip-assets",
         action="store_true",
         help="Keep original remote asset URLs instead of downloading them.",
+    )
+    parser.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help="Reuse assets already present in the output 'assets/' directory instead of re-downloading them. "
+        "Without this flag every asset is fetched again (rewrite everything).",
     )
     parser.add_argument(
         "--output-format",
@@ -261,7 +338,7 @@ def discover_items(session: requests.Session) -> list[dict]:
         article_links = parse_article_links(index_html)
 
     items: list[dict] = []
-    for link in article_links:
+    for link in progress_bar(article_links, desc="Fetching articles", unit="page"):
         article_html = fetch_text(session, link)
         items.append(parse_article_page(article_html, link))
     return items
@@ -344,6 +421,15 @@ def resolve_asset(
     return absolute_url
 
 
+def build_asset_stem(url: str, index: int) -> str:
+    parsed = urlparse(url)
+    raw_name = Path(parsed.path).name
+    stem_source = raw_name[: -len(Path(raw_name).suffix)] if raw_name else f"asset-{index:04d}"
+    stem = slugify(stem_source) or f"asset-{index:04d}"
+    digest = hashlib.sha1(url.encode("utf-8")).hexdigest()[:10]
+    return f"{stem}-{digest}"
+
+
 def build_asset_path(url: str, content_type: str | None, index: int) -> Path:
     parsed = urlparse(url)
     raw_name = Path(parsed.path).name
@@ -351,10 +437,7 @@ def build_asset_path(url: str, content_type: str | None, index: int) -> Path:
     if not suffix:
         guessed = mimetypes.guess_extension((content_type or "").split(";", 1)[0].strip())
         suffix = guessed or ".bin"
-    stem_source = raw_name[: -len(Path(raw_name).suffix)] if raw_name else f"asset-{index:04d}"
-    stem = slugify(stem_source) or f"asset-{index:04d}"
-    digest = hashlib.sha1(url.encode("utf-8")).hexdigest()[:10]
-    return Path("assets") / f"{stem}-{digest}{suffix}"
+    return Path("assets") / f"{build_asset_stem(url, index)}{suffix}"
 
 
 def download_asset(session: requests.Session, url: str, output_dir: Path, index: int) -> AssetRecord:
@@ -615,10 +698,12 @@ def build_prepared_posts(
     session: requests.Session,
     output_dir: Path,
     download_assets: bool,
-) -> list[PreparedPost]:
+    skip_existing: bool = False,
+) -> tuple[list[PreparedPost], AssetStore | None]:
     prepared: list[PreparedPost] = []
-    asset_store = AssetStore(output_dir) if download_assets else None
-    for index, item in enumerate(items, start=1):
+    asset_store = AssetStore(output_dir, skip_existing=skip_existing) if download_assets else None
+    bar = progress_bar(items, desc="Downloading assets", unit="post")
+    for index, item in enumerate(bar, start=1):
         local_html, assets = rewrite_asset_urls(
             item["content_html"],
             session,
@@ -642,7 +727,9 @@ def build_prepared_posts(
                 assets=assets,
             )
         )
-    return prepared
+        if asset_store is not None:
+            bar.set_postfix(downloaded=asset_store.downloaded, reused=asset_store.skipped)
+    return prepared, asset_store
 
 
 def choose_html(prepared: PreparedPost, args: argparse.Namespace, target: str) -> str:
@@ -710,11 +797,12 @@ def main() -> int:
     if args.limit is not None:
         items = items[: args.limit]
 
-    prepared_posts = build_prepared_posts(
+    prepared_posts, asset_store = build_prepared_posts(
         items,
         session,
         output_dir,
         download_assets=not args.skip_assets,
+        skip_existing=args.skip_existing,
     )
     assets_by_post = {prepared.post_id: [asset.__dict__ for asset in prepared.assets] for prepared in prepared_posts}
 
@@ -761,7 +849,9 @@ def main() -> int:
         print("Assets were left as remote URLs.")
     else:
         asset_count = sum(len(post_assets) for post_assets in assets_by_post.values())
-        print(f"Downloaded {asset_count} asset references into {assets_dir}")
+        print(f"Prepared {asset_count} asset references into {assets_dir}")
+        if asset_store is not None:
+            print(f"  Downloaded {asset_store.downloaded} new, reused {asset_store.skipped} existing")
     if rss_path is not None:
         print(f"Wrote RSS archive to {rss_path}")
     return 0
